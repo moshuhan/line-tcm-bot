@@ -2,3 +2,7 @@ node_modules
 .env
 __pycache__/
 *.pyc
+
+# JMeter 執行紀錄（會記錄 -J 帶入的 channelSecret，絕不能 commit）
+jmeter.log
+*.jtl
