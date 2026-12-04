@@ -172,9 +172,15 @@ line_bot_api = LineBotApi(os.getenv('LINE_CHANNEL_ACCESS_TOKEN'))
 line_webhook_handler = WebhookHandler(os.getenv('LINE_CHANNEL_SECRET'))
 # 使用 httpx + RetryTransport 緩解連線瞬斷
 _retry = Retry(total=3, backoff_factor=0.5)
+# 注意：有自訂 transport 時，httpx.Client(limits=...) 不會生效，連線上限要設在內層的 HTTPTransport。
+# 上課時可能上百人同時發問，每個 worker 開到 200 條連線，避免在連線池排隊。
 _http_client = httpx.Client(
-    transport=RetryTransport(retry=_retry),
-    limits=httpx.Limits(max_keepalive_connections=5, max_connections=20),
+    transport=RetryTransport(
+        transport=httpx.HTTPTransport(
+            limits=httpx.Limits(max_keepalive_connections=50, max_connections=200),
+        ),
+        retry=_retry,
+    ),
 )
 client = OpenAI(api_key=os.getenv("OPENAI_API_KEY"), http_client=_http_client)
 
@@ -1663,7 +1669,8 @@ def handle_message(event):
     user_id = event.source.user_id
     user_text = (event.message.text or "").strip()
     try:
-        _start_loading_indicator(user_id)
+        # 「輸入中」動畫改在背景送出，不讓這個 LINE API 往返佔用回答時間
+        threading.Thread(target=_start_loading_indicator, args=(user_id,), daemon=True).start()
         if not _tcm_openai_reply(user_id, user_text, reply_token=event.reply_token):
             try:
                 line_bot_api.reply_message(event.reply_token, text_with_quick_reply("An error occurred, please try again." if FORCE_LANG == "en" else "處理時發生錯誤，請稍後再試。"))
