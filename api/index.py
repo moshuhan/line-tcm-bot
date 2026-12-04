@@ -246,7 +246,8 @@ FORCE_LANG = os.getenv("FORCE_LANG", "").strip().lower()  # "en" | "" (空=動�
 # 取代 max_tokens——這三個呼叫點已經配合改好，若之後要換回 gpt-4o 系列，記得把這兩個參數
 # 換回來（gpt-4o 系列吃 max_tokens，且支援自訂 temperature，拿掉 temperature 只是少了那個
 # 0.2 的低隨機性調校，不會報錯，但建議換回來維持原本的穩定輸出風格）。
-_SMART_QA_MODEL = "gpt-5.4"
+# 可在 Railway 設 QA_MODEL 換模型做速度／品質比較，不設就用 gpt-5.4。
+_SMART_QA_MODEL = os.getenv("QA_MODEL", "").strip() or "gpt-5.4"
 
 # 推理強度：gpt-5 系列會先「思考」再回答，思考越多回得越慢。可在 Railway 設 QA_REASONING_EFFORT
 # （none / minimal / low / medium / high）調整速度與品質的取捨，不設就用模型預設值。
@@ -919,7 +920,7 @@ def _tcm_openai_reply(user_id, text, reply_token=None):
             _rt = getattr(getattr(_u, "completion_tokens_details", None), "reasoning_tokens", None)
             print(f"[QA timing] retrieval={t_retrieval:.1f}s llm={t_llm:.1f}s total={time.time() - start_ts:.1f}s "
                   f"prompt_tokens={_u.prompt_tokens} completion_tokens={_u.completion_tokens} reasoning_tokens={_rt} "
-                  f"effort={_QA_REASONING_EFFORT or 'default'}")
+                  f"effort={_QA_REASONING_EFFORT or 'default'} model={_SMART_QA_MODEL}")
         except Exception:
             pass
         base_reply = (resp.choices[0].message.content or "").strip()[:800]
