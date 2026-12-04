@@ -245,17 +245,20 @@
 
 | 變數 | 說明 |
 |------|------|
-| `LINE_CHANNEL_ACCESS_TOKEN` | LINE Developers Console |
-| `LINE_CHANNEL_SECRET` | LINE Developers Console |
-| `OPENAI_API_KEY` | OpenAI API Key |
-| `REDIS_URL` | Railway Redis 連線字串 |
-| `MONGO_URL` | Railway MongoDB 連線字串 |
-| `CLOUDINARY_CLOUD_NAME` / `CLOUDINARY_API_KEY` / `CLOUDINARY_API_SECRET` | TTS 語音檔雲端儲存 |
-| `AZURE_SPEECH_KEY` | Azure Speech Service 金鑰（口說教練發音評估用） |
-| `AZURE_SPEECH_REGION` | Azure 部署區域，例如 `eastasia`（口說教練發音評估用） |
-| `REPORT_EMAIL` | 每週 PDF 報告寄送信箱 |
+| `LINE_CHANNEL_ACCESS_TOKEN` | **必填**　LINE Developers Console |
+| `LINE_CHANNEL_SECRET` | **必填**　LINE Developers Console |
+| `OPENAI_API_KEY` | **必填**　OpenAI API Key |
+| `MONGO_URL` | **必填**　Railway MongoDB 連線字串（沒設時遊戲資料存暫存檔，重新部署即消失） |
+| `REDIS_URL` | **必填**　Railway Redis 連線字串 |
+| `LIFF_CHANNEL_ID` | LIFF 頁面登入驗證用的 LINE Login Channel ID |
 | `CRON_SECRET` | 保護 /api/cron/weekly 的密鑰 |
-| `SMTP_HOST` / `SMTP_PORT` / `SMTP_USER` / `SMTP_PASSWORD` | 每週報告 SMTP |
+| `REPORT_EMAIL` | 每週報告收件信箱 |
+| `RESEND_API_KEY` | 每週報告寄信（Resend） |
+| `PUBLIC_BASE_URL` | 選填　分享卡圖片網址前綴（建議設正式網域） |
+| `GM_LIFE_LIFF_ID` | 選填　遊戲 LIFF ID（有預設值） |
+| `FORCE_LANG` | 選填　英文版設 `en` |
+| `LINE_FORCE_PUSH` | 選填　預設 `true` |
+| `LIFF_DEBUG_TOKEN`、`GM_DEMO_MODE`、`GM_DEV_SECRET`、`GM_DEV_USER_IDS` | ⚠️ 只限本機 / demo，正式環境不要設 |
 
 ---
 
