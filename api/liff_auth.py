@@ -22,7 +22,11 @@ def verify_liff_id_token(id_token):
     成功回傳 {"user_id": str, "raw": dict}；失敗（token 無效、逾期、未設定 channel）回傳 None。
     """
     channel_id = os.getenv("LIFF_CHANNEL_ID", "").strip()
-    if not id_token or not channel_id:
+    if not channel_id:
+        print("[liff_auth] 驗證失敗：未設定 LIFF_CHANNEL_ID 環境變數")
+        return None
+    if not id_token:
+        print("[liff_auth] 驗證失敗：請求沒有帶 ID Token（LIFF Scope 是否勾了 openid？）")
         return None
     try:
         resp = requests.post(
@@ -31,11 +35,19 @@ def verify_liff_id_token(id_token):
             timeout=5,
         )
         if resp.status_code != 200:
+            # 只記錄 LINE 回的錯誤說明（例如 IdToken expired / Invalid IdToken audience），不記錄 token 本身
+            try:
+                detail = resp.json().get("error_description") or resp.text[:200]
+            except Exception:
+                detail = resp.text[:200]
+            print(f"[liff_auth] 驗證失敗：LINE 回 {resp.status_code}，{detail}（LIFF_CHANNEL_ID={channel_id}）")
             return None
         data = resp.json()
         user_id = (data.get("sub") or "").strip()
         if not user_id:
+            print("[liff_auth] 驗證失敗：LINE 回傳內容沒有 sub")
             return None
         return {"user_id": user_id, "raw": data}
-    except Exception:
+    except Exception as e:
+        print(f"[liff_auth] 驗證失敗：呼叫 LINE 驗證端點發生例外 {e!r}")
         return None
