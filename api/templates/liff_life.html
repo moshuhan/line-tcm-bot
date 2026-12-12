@@ -260,12 +260,45 @@ function pic(item, cls="pic"){ // 有圖用圖，沒有就用 emoji 底卡
   return `<img class="${cls}" src="${imgUrl(item.image)}" alt="" loading="lazy" onerror="this.outerHTML='<div class=&quot;em&quot;>${em}</div>'">`;
 }
 
+// ---------- LIFF 驗證失敗處理 ----------
+// liff.getIDToken() 可能回傳 LINE 快取的過期 ID Token，後端驗證就會一律 401、頁面整片空白。
+// 遇到 401 時自動登出再登入一次換新 Token（用 sessionStorage 防止無限重導），
+// 仍失敗就在畫面上方直接顯示錯誤，方便排查。
+function showApiError(msg) {
+  let bar = document.getElementById("api-error-bar");
+  if (!bar) {
+    bar = document.createElement("div");
+    bar.id = "api-error-bar";
+    bar.style.cssText = "position:fixed;top:0;left:0;right:0;z-index:9999;background:#b3261e;color:#fff;font-size:13px;padding:10px 14px;line-height:1.5;";
+    document.body.appendChild(bar);
+  }
+  bar.textContent = msg;
+}
+async function authedFetch(path, init) {
+  const res = await fetch(path, init);
+  const isRealLiff = typeof liff !== "undefined" && !(typeof DEBUG_MODE !== "undefined" && DEBUG_MODE) && !(typeof DEMO_MODE !== "undefined" && DEMO_MODE);
+  if (res.status === 401 && isRealLiff) {
+    const last = Number(sessionStorage.getItem("liffReloginAt") || 0);
+    if (Date.now() - last > 60000) {
+      sessionStorage.setItem("liffReloginAt", String(Date.now()));
+      try { liff.logout(); } catch (e) {}
+      location.reload();   // LINE 內建瀏覽器不能直接呼叫 liff.login()，重新載入讓 liff.init 自動登入換新 Token
+      return new Promise(() => {});   // 頁面即將重導，不讓後續程式拿到錯誤資料
+    }
+    showApiError("登入驗證失敗（401），請關閉後重新從選單開啟；若持續發生請截圖給助教。");
+  } else if (!res.ok) {
+    showApiError(`伺服器錯誤（${res.status}）：${path}`);
+  } else {
+    sessionStorage.removeItem("liffReloginAt");
+  }
+  return res;
+}
 async function api(path, opts={}){
   const headers = { "Content-Type":"application/json" };
   if(idToken) headers["Authorization"] = "Bearer " + idToken;
   if(DEBUG_MODE && Q.get("as")) headers["X-Debug-User"] = Q.get("as");
   let res;
-  try { res = await fetch(path, { method: opts.method || "GET", headers, body: opts.body ? JSON.stringify(opts.body) : undefined }); }
+  try { res = await authedFetch(path, { method: opts.method || "GET", headers, body: opts.body ? JSON.stringify(opts.body) : undefined }); }
   catch(e){ toast("網路不穩，請再試一次"); throw e; }
   let data = {};
   try { data = await res.json(); } catch(e){}
@@ -759,7 +792,7 @@ async function boot(){
     go(view, { tab: dl.tab === "formula" || dl.tab === "recipe" ? dl.tab : undefined, open: dl.open || undefined, req: dl.req || undefined });
   } catch(e){
     $("#v-home").classList.add("on");
-    $("#v-home").innerHTML = `<div class="card"><h3>無法開啟</h3><p class="muted">請從 LINE 內開啟這個頁面。（${esc(e.message || "LIFF 初始化失敗")}）</p></div>`;
+    $("#v-home").innerHTML = `<div class="card"><h3>無法開啟</h3><p class="muted">請從 LINE 內開啟這個頁面。（${esc(((e && e.code) ? e.code + " " : "") + (e.message || "LIFF 初始化失敗"))}）</p></div>`;
   } finally { loading(false); }
 }
 boot();
