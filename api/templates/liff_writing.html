@@ -169,19 +169,52 @@ let debounceTimer = null;
 let lastReviewResult = null;
 let currentPage = "home";
 
+// ---------- LIFF 驗證失敗處理 ----------
+// liff.getIDToken() 可能回傳 LINE 快取的過期 ID Token，後端驗證就會一律 401、頁面整片空白。
+// 遇到 401 時自動登出再登入一次換新 Token（用 sessionStorage 防止無限重導），
+// 仍失敗就在畫面上方直接顯示錯誤，方便排查。
+function showApiError(msg) {
+  let bar = document.getElementById("api-error-bar");
+  if (!bar) {
+    bar = document.createElement("div");
+    bar.id = "api-error-bar";
+    bar.style.cssText = "position:fixed;top:0;left:0;right:0;z-index:9999;background:#b3261e;color:#fff;font-size:13px;padding:10px 14px;line-height:1.5;";
+    document.body.appendChild(bar);
+  }
+  bar.textContent = msg;
+}
+async function authedFetch(path, init) {
+  const res = await fetch(path, init);
+  const isRealLiff = typeof liff !== "undefined" && !(typeof DEBUG_MODE !== "undefined" && DEBUG_MODE) && !(typeof DEMO_MODE !== "undefined" && DEMO_MODE);
+  if (res.status === 401 && isRealLiff) {
+    const last = Number(sessionStorage.getItem("liffReloginAt") || 0);
+    if (Date.now() - last > 60000) {
+      sessionStorage.setItem("liffReloginAt", String(Date.now()));
+      try { liff.logout(); } catch (e) {}
+      location.reload();   // LINE 內建瀏覽器不能直接呼叫 liff.login()，重新載入讓 liff.init 自動登入換新 Token
+      return new Promise(() => {});   // 頁面即將重導，不讓後續程式拿到錯誤資料
+    }
+    showApiError("登入驗證失敗（401），請關閉後重新從選單開啟；若持續發生請截圖給助教。");
+  } else if (!res.ok) {
+    showApiError(`伺服器錯誤（${res.status}）：${path}`);
+  } else {
+    sessionStorage.removeItem("liffReloginAt");
+  }
+  return res;
+}
 function authHeaders() {
   return idToken ? { "Authorization": "Bearer " + idToken, "Content-Type": "application/json" } : { "Content-Type": "application/json" };
 }
 async function apiGet(path) {
-  const res = await fetch(path, { headers: authHeaders() });
+  const res = await authedFetch(path, { headers: authHeaders() });
   return res.json();
 }
 async function apiPost(path, body) {
-  const res = await fetch(path, { method: "POST", headers: authHeaders(), body: JSON.stringify(body || {}) });
+  const res = await authedFetch(path, { method: "POST", headers: authHeaders(), body: JSON.stringify(body || {}) });
   return res.json();
 }
 async function apiDelete(path) {
-  const res = await fetch(path, { method: "DELETE", headers: authHeaders() });
+  const res = await authedFetch(path, { method: "DELETE", headers: authHeaders() });
   return res.json();
 }
 function escapeHtml(s) {
@@ -218,6 +251,7 @@ async function initApp() {
       if (!liff.isLoggedIn()) { liff.login(); return; }
       idToken = liff.getIDToken();
     } catch (e) {
+      showApiError(`LIFF 初始化失敗：${(e && (e.code || ""))} ${(e && e.message) || e}（網址：${location.origin + location.pathname}）`);
       document.getElementById("topic-groups").innerHTML = '<div class="text-center text-slate-400 text-sm py-16">LIFF 初始化失敗，請從 LINE 內開啟這個頁面。</div>';
       return;
     }
