@@ -249,6 +249,37 @@ def _qa_chat_completion(**kwargs):
             print(f"[QA] reasoning_effort={_QA_REASONING_EFFORT} 不被接受，改用模型預設：{e}")
     return client.chat.completions.create(**kwargs)
 
+def _qa_content_with_retry(tag, max_completion_tokens, **kwargs):
+    """
+    呼叫 _qa_chat_completion 並回傳文字內容。gpt-5 系列的「思考」token 也算在 max_completion_tokens
+    裡，題目較難時可能整個額度都被思考用光、實際回覆是空的（finish_reason=length，不會丟例外）。
+    遇到空回覆就記錄原因，並用 reasoning_effort=low、加倍額度重試一次。
+    """
+    resp = _qa_chat_completion(max_completion_tokens=max_completion_tokens, **kwargs)
+    content = (resp.choices[0].message.content or "").strip()
+    if content:
+        return content
+    try:
+        _u = resp.usage
+        _rt = getattr(getattr(_u, "completion_tokens_details", None), "reasoning_tokens", None)
+        print(f"[{tag}] 空回覆 finish_reason={resp.choices[0].finish_reason} "
+              f"completion_tokens={_u.completion_tokens} reasoning_tokens={_rt}，改用 low 推理強度重試")
+    except Exception:
+        print(f"[{tag}] 空回覆，改用 low 推理強度重試")
+    kwargs.setdefault("model", _SMART_QA_MODEL)
+    try:
+        resp = client.chat.completions.create(
+            reasoning_effort="low", max_completion_tokens=max_completion_tokens * 2, **kwargs
+        )
+    except Exception as e:
+        if "reasoning" not in str(e).lower():
+            raise
+        resp = client.chat.completions.create(max_completion_tokens=max_completion_tokens * 2, **kwargs)
+    content = (resp.choices[0].message.content or "").strip()
+    if not content:
+        print(f"[{tag}] 重試後仍是空回覆 finish_reason={resp.choices[0].finish_reason}")
+    return content
+
 # --- QuickReply ---
 # 聊天室現在只有中醫問答一種功能，不需要模式切換按鈕，統一不附加 quick reply。
 def text_with_quick_reply(content):
@@ -1050,14 +1081,14 @@ def _exam_explain_answer(question_text, correct_answer_text, user_followup=None)
             f"請說明這一題的詳解：為什麼答案是這個選項，並簡要指出其他選項錯在哪裡。"
         )
     try:
-        resp = _qa_chat_completion(
+        return _qa_content_with_retry(
+            "ExamFollowUp",
+            2000,
             messages=[
                 {"role": "system", "content": _TCM_SYSTEM_PROMPT},
                 {"role": "user", "content": user_prompt},
             ],
-            max_completion_tokens=600,
         )
-        return (resp.choices[0].message.content or "").strip()
     except Exception:
         traceback.print_exc()
         return ""
@@ -1097,15 +1128,16 @@ def _exam_explain_structured(question_text, options, correct_answer_text):
         "breakdown 陣列依題目性質決定要不要放內容，完全不適用就給空陣列 []。"
     )
     try:
-        resp = _qa_chat_completion(
+        content = _qa_content_with_retry(
+            "ExamExplain",
+            3000,
             messages=[
                 {"role": "system", "content": _TCM_SYSTEM_PROMPT},
                 {"role": "user", "content": user_prompt},
             ],
-            max_completion_tokens=900,
             response_format={"type": "json_object"},
         )
-        return json.loads(resp.choices[0].message.content or "{}")
+        return json.loads(content) if content else None
     except Exception:
         traceback.print_exc()
         return None
