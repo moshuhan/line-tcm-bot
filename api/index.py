@@ -658,17 +658,11 @@ def send_course_inquiry_flex(user_id, reply_token=None):
 
 # --- QuickReply ---
 def quick_reply_items():
+    # 聊天室只保留中醫問答：口說、寫作改由選單上的 LIFF 口說教練／寫作教練提供，只留課務查詢按鈕。
     if FORCE_LANG == "en":
-        return QuickReply(
-            items=[
-                QuickReplyButton(action=MessageAction(label="Speaking Practice", text="Speaking Practice")),
-                QuickReplyButton(action=MessageAction(label="Writing Revision", text="Writing Revision")),
-            ]
-        )
+        return None
     return QuickReply(
         items=[
-            QuickReplyButton(action=MessageAction(label="口說練習", text="口說練習")),
-            QuickReplyButton(action=MessageAction(label="寫作修改", text="寫作修改")),
             QuickReplyButton(action=MessageAction(label="課務查詢", text="課務查詢")),
         ]
     )
@@ -1892,8 +1886,11 @@ def _process_voice_sync(user_id, message_id, mode=None):
         elif is_off_topic(transcript_text):
             line_bot_api.push_message(user_id, text_with_quick_reply(OFF_TOPIC_REPLY))
         else:
-            process_ai_request(None, user_id, transcript_text, is_voice=True)
-        print(f"[VOICE] done other mode")
+            # 與文字提問走同一套中醫問答（國考題庫優先、教材補充），沒有 reply_token 時會用 push 回覆
+            _start_loading_indicator(user_id)
+            if not _tcm_openai_reply(user_id, transcript_text, reply_token=None):
+                line_bot_api.push_message(user_id, text_with_quick_reply("An error occurred, please try again." if FORCE_LANG == "en" else "處理時發生錯誤，請稍後再試。"))
+        print(f"[VOICE] done -> TCM Q&A")
     except Exception as e:
         print(f"[VOICE] CRITICAL err={e}")
         traceback.print_exc()
@@ -2261,34 +2258,8 @@ def handle_postback(event):
         if data == "action=course" or data == "action=weekly":
             send_course_inquiry_flex(user_id, reply_token=event.reply_token)
             return
-        # mode=tcm / mode=speaking / mode=writing（Rich Menu 切換）
-        mode = data.split("=")[1].strip() if "=" in data else "tcm"
-        mode_map = {"tcm": "🩺 中醫問答", "speaking": "🗣️ 口說練習", "writing": "✍️ 寫作修訂"}
-        _set_cached_mode(user_id, mode)
-        redis_ok = False
-        try:
-            if redis:
-                redis.set(_redis_user_mode_key(user_id), mode)
-                redis_ok = True
-                # 寫入後立即讀回驗證（供除錯）
-                verify = redis.get(_redis_user_mode_key(user_id))
-                v = verify.decode("utf-8").strip() if isinstance(verify, bytes) else str(verify or "").strip()
-                verified = (v == mode)
-                print(f"[MODE] Postback user_id={user_id} set_mode={mode} redis_ok={redis_ok} verified={verified}")
-        except Exception as e:
-            print(f"[MODE] Postback user_id={user_id} set_mode={mode} redis_set_failed err={e}")
-        # 與 CLI/文字指令一致的切換訊息（寫作修訂需含操作指引）
-        if mode == REVISION_MODE:
-            msg = REVISION_MODE_PROMPT
-            if not redis:
-                msg += "\n\n⚠️ 模式無法儲存（Redis 未設定），請確認 REDIS_URL 環境變數。"
-            line_bot_api.reply_message(event.reply_token, text_with_quick_reply_writing(msg))
-        elif mode == "speaking":
-            msg = "已切換至【🗣️ 口說練習】模式，可傳送語音或文字。"
-            line_bot_api.reply_message(event.reply_token, text_with_quick_reply(msg))
-        else:
-            msg = f"已切換至【{mode_map.get(mode, mode)}】模式"
-            line_bot_api.reply_message(event.reply_token, text_with_quick_reply(msg))
+        # 舊版 Rich Menu 的 mode=tcm / speaking / writing 切換已停用（聊天室只保留中醫問答），不回覆。
+        return
     except Exception as e:
         traceback.print_exc()
         try:
@@ -2323,103 +2294,9 @@ def handle_message(event):
 
         suppress_yes_no_command = False
 
-        # --- Rich Menu 按鈕：立即回覆，避免延遲 ---
-        if user_text in ("中醫問答", "回到中醫問答", "TCM Q&A"):
-            _set_cached_mode(user_id, "tcm")
-            if redis:
-                for _attempt in range(3):
-                    try:
-                        with _redis_mode_lock:
-                            redis.set(_redis_user_mode_key(user_id), "tcm", ex=86400)
-                        break
-                    except Exception as _e:
-                        print(f"[MODE] TCM Q&A redis set failed attempt={_attempt} err={_e}")
-                        if _attempt < 2:
-                            time.sleep(0.2)
-            if FORCE_LANG == "en" or user_text == "TCM Q&A":
-                confirm_msg = "Switched to [🩺 TCM Q&A] mode. What would you like to ask?"
-            else:
-                confirm_msg = "已切換至【🩺 中醫問答】模式，有什麼想問的嗎？"
-            line_bot_api.reply_message(
-                event.reply_token,
-                text_with_quick_reply(confirm_msg),
-            )
-            return
-        if user_text in ("口說練習", "Speaking Practice"):
-            _set_cached_mode(user_id, "speaking")
-            if redis:
-                for _attempt in range(3):
-                    try:
-                        with _redis_mode_lock:
-                            redis.set(_redis_user_mode_key(user_id), "speaking", ex=86400)
-                        break
-                    except Exception as _e:
-                        print(f"[MODE] Speaking Practice redis set failed attempt={_attempt} err={_e}")
-                        if _attempt < 2:
-                            time.sleep(0.2)
-            if FORCE_LANG == "en" or user_text == "Speaking Practice":
-                confirm_msg = "Switched to [🗣️ Speaking Practice] mode. Send a voice message or type a sentence."
-            else:
-                confirm_msg = "已切換至【🗣️ 口說練習】模式，可傳送語音或文字。"
-            line_bot_api.reply_message(event.reply_token, text_with_quick_reply(confirm_msg))
-            return
-        if user_text in ("寫作修改", "寫作修訂", "Writing Revision"):
-            _set_cached_mode(user_id, REVISION_MODE)
-            if redis:
-                for _attempt in range(3):
-                    try:
-                        with _redis_mode_lock:
-                            redis.set(_redis_user_mode_key(user_id), REVISION_MODE, ex=86400)
-                        break
-                    except Exception as _e:
-                        print(f"[MODE] Writing Revision redis set failed attempt={_attempt} err={_e}")
-                        if _attempt < 2:
-                            time.sleep(0.2)
-            if FORCE_LANG == "en" or user_text == "Writing Revision":
-                msg = "You are now in [✍️ Writing Revision] mode. Please paste the paragraph you'd like to revise."
-                if not redis:
-                    msg += "\n\n⚠️ Mode could not be saved (Redis not configured). Please check the REDIS_URL environment variable."
-            else:
-                msg = REVISION_MODE_PROMPT
-                if not redis:
-                    msg += "\n\n⚠️ 模式無法儲存（Redis 未設定），請確認 REDIS_URL 環境變數。"
-            line_bot_api.reply_message(event.reply_token, text_with_quick_reply_writing(msg))
-            return
+        # 聊天室只保留中醫問答：「中醫問答／口說練習／寫作修改」等模式切換已移除，這些文字一律當成問題交給 AI。
         if user_text == "課務查詢":
             send_course_inquiry_flex(user_id, reply_token=event.reply_token)
-            return
-
-        # --- 寫作修訂模式隔離：優先判斷，跳過中醫邏輯 ---
-        # 直接讀 Redis（繞過本地快取），避免 Vercel 多實例快取不同步導致誤判
-        current_mode = None
-        if redis:
-            try:
-                _v = redis.get(_redis_user_mode_key(user_id))
-                if _v:
-                    current_mode = (_v.decode("utf-8") if isinstance(_v, bytes) else str(_v)).strip()
-            except Exception:
-                pass
-        if not current_mode:
-            current_mode = _safe_get_mode(user_id)
-        print(f"[MODE] handle_message user_id={user_id} current_mode={current_mode} text_preview={user_text[:50]!r}")
-        if current_mode == REVISION_MODE:
-            print(f"[MODE] handle_message -> REVISION_MODE branch, skipping TCM Assistant")
-            if user_text in ("寫作修改", "寫作修訂", "Writing Revision"):
-                if FORCE_LANG == "en" or user_text == "Writing Revision":
-                    re_enter_msg = "You are now in [✍️ Writing Revision] mode. Please paste the paragraph you'd like to revise."
-                else:
-                    re_enter_msg = REVISION_MODE_PROMPT
-                line_bot_api.reply_message(
-                    event.reply_token,
-                    text_with_quick_reply_writing(re_enter_msg),
-                )
-                return
-            line_bot_api.reply_message(
-                event.reply_token,
-                TextSendMessage(text="Analyzing your writing, please wait... ✨" if FORCE_LANG == "en" else "正在分析你的寫作，請稍候... ✨"),
-            )
-            print(f"[REVISION] running sync (worker) user_id={user_id}")
-            _revision_handler(user_id, user_text)
             return
 
         # 課務查詢／本週重點：統一以 Flex Message 回傳
@@ -2537,86 +2414,15 @@ def handle_message(event):
             send_course_inquiry_flex(user_id, reply_token=event.reply_token)
             return
 
-        if user_text in ("練習下一句", "Next Sentence"):
-            mode = _safe_get_mode(user_id)
-            if mode == "speaking":
-                next_sentence = _generate_next_practice_sentence()
-                if next_sentence:
-                    _set_practice_sentence(user_id, next_sentence)
-                if FORCE_LANG == "en" or user_text == "Next Sentence":
-                    if next_sentence:
-                        msg = f"💡 Try this sentence:\n\"{next_sentence}\"\n\nSend a voice message to practice!"
-                    else:
-                        msg = "Send a voice message to start practicing — I'll analyze your pronunciation!"
-                else:
-                    if next_sentence:
-                        msg = f"💡 建議練習這句：\n「{next_sentence}」\n\n傳語音跟著唸！"
-                    else:
-                        msg = "請傳送語音訊息開始練習～我會幫你分析發音！"
-                line_bot_api.reply_message(
-                    event.reply_token,
-                    text_with_quick_reply_speak_practice(msg),
-                )
-                return
-        if user_text in ("結束練習", "End Practice"):
-            _set_cached_mode(user_id, "tcm")
-            if redis:
-                for _attempt in range(3):
-                    try:
-                        with _redis_mode_lock:
-                            redis.set(_redis_user_mode_key(user_id), "tcm", ex=86400)
-                        break
-                    except Exception as _e:
-                        print(f"[MODE] End Practice redis set failed attempt={_attempt} err={_e}")
-                        if _attempt < 2:
-                            time.sleep(0.2)
-            else:
-                print(f"[MODE] End Practice: redis unavailable, mode only in local cache")
-            if FORCE_LANG == "en" or user_text == "End Practice":
-                end_msg = "Speaking practice ended. Switched back to TCM Q&A mode."
-            else:
-                end_msg = "已結束口說練習，已切換回中醫問答模式。"
-            line_bot_api.reply_message(
-                event.reply_token,
-                text_with_quick_reply(end_msg),
-            )
-            return
-
-        # 最終路由：直接讀 Redis，跳過本地快取，避免多 worker 快取不同步導致誤判
-        mode = None
-        if redis:
+        # 一律走中醫問答（不再依模式分流到口說／寫作）
+        _start_loading_indicator(user_id)
+        if not _tcm_openai_reply(user_id, user_text, reply_token=event.reply_token):
             try:
-                with _redis_mode_lock:
-                    _rv = redis.get(_redis_user_mode_key(user_id))
-                if _rv:
-                    mode = (_rv.decode("utf-8") if isinstance(_rv, bytes) else str(_rv)).strip()
-            except Exception as _e:
-                print(f"[MODE] final routing redis read failed: {_e}")
-        if not mode:
-            mode = _safe_get_mode(user_id)
-        print(f"[MODE] handle_message -> AI (current_mode={mode!r})")
-
-        # 統一 TCM 問答：tcm / quiz 一律走同一邏輯（避免 push：直接用 reply_token 回覆最終結果）
-        if mode in ("tcm", "quiz"):
-            _start_loading_indicator(user_id)
-            if not _tcm_openai_reply(user_id, user_text, reply_token=event.reply_token):
-                try:
-                    line_bot_api.reply_message(event.reply_token, text_with_quick_reply("An error occurred, please try again." if FORCE_LANG == "en" else "處理時發生錯誤，請稍後再試。"))
-                except Exception:
-                    pass
-            # 七天後（冷卻）弱項檢查：先回答原問題，之後再詢問是否要複習筆記
-            _maybe_send_review_prompt(user_id, reply_token=None)
-            return
-
-        # 口說 / 寫作：依模式顯示載入訊息並走 Assistant API
-        if FORCE_LANG == "en":
-            mode_name = {"speaking": "🗣️ Speaking Practice", "writing": "✍️ Writing Revision"}.get(mode, mode)
-            analyzing_msg = f"Analyzing in [{mode_name}] mode, please wait... ✨"
-        else:
-            mode_name = {"speaking": "🗣️ 口說練習", "writing": "✍️ 寫作修訂"}.get(mode, mode)
-            analyzing_msg = f"正在以【{mode_name}】模式分析中..."
-        line_bot_api.reply_message(event.reply_token, TextSendMessage(text=analyzing_msg))
-        _run_ai_work(user_id, user_text)
+                line_bot_api.reply_message(event.reply_token, text_with_quick_reply("An error occurred, please try again." if FORCE_LANG == "en" else "處理時發生錯誤，請稍後再試。"))
+            except Exception:
+                pass
+        # 七天後（冷卻）弱項檢查：先回答原問題，之後再詢問是否要複習筆記
+        _maybe_send_review_prompt(user_id, reply_token=None)
     except Exception as e:
         traceback.print_exc()
         err_msg = str(e).strip()[:100]
@@ -2653,8 +2459,9 @@ def handle_audio(event):
         TextSendMessage(text="Converting voice, please wait... 🎙️" if FORCE_LANG == "en" else "正在轉換語音，請稍候... 🎙️"),
     )
 
-    print(f"[VOICE] running sync (worker) user_id={user_id} captured_mode={captured_mode}")
-    _process_voice_sync(user_id, message_id, mode=captured_mode)
+    # 口說練習模式已移除：語音一律轉成文字，當成中醫問題回答
+    print(f"[VOICE] running sync (worker) user_id={user_id} -> transcribe + TCM Q&A")
+    _process_voice_sync(user_id, message_id, mode="tcm")
 
 
 @line_webhook_handler.add(MessageEvent, message=ImageMessage)
