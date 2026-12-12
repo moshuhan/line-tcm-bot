@@ -246,14 +246,28 @@ _QA_REASONING_EFFORT = os.getenv("QA_REASONING_EFFORT", "").strip().lower()
 def _qa_chat_completion(**kwargs):
     """呼叫 _SMART_QA_MODEL；有設 QA_REASONING_EFFORT 就帶上，模型不接受該值時自動拿掉重試，避免整個問答掛掉。"""
     kwargs.setdefault("model", _SMART_QA_MODEL)
-    if _QA_REASONING_EFFORT:
+    effort = kwargs.pop("reasoning_effort", None) or _QA_REASONING_EFFORT  # 呼叫端可單獨指定
+    if effort:
         try:
-            return client.chat.completions.create(reasoning_effort=_QA_REASONING_EFFORT, **kwargs)
+            return client.chat.completions.create(reasoning_effort=effort, **kwargs)
         except Exception as e:
             if "reasoning" not in str(e).lower():
                 raise
-            print(f"[QA] reasoning_effort={_QA_REASONING_EFFORT} 不被接受，改用模型預設：{e}")
+            print(f"[QA] reasoning_effort={effort} 不被接受，改用模型預設：{e}")
     return client.chat.completions.create(**kwargs)
+
+# 國考題庫「AI 即刻問」（完整詳解）與追問專用：聊天室那份 _TCM_SYSTEM_PROMPT 主要在規範蘇格拉底式
+# 引導與社交短句，對寫詳解沒有幫助又很長；這裡用精簡版，加上較低的推理強度，回覆會快很多。
+# 推理強度可用 EXAM_EXPLAIN_REASONING_EFFORT 環境變數調整（none / low / medium / high），預設 low。
+_EXAM_EXPLAIN_REASONING_EFFORT = os.getenv("EXAM_EXPLAIN_REASONING_EFFORT", "").strip().lower() or "low"
+_EXAM_EXPLAIN_SYSTEM_PROMPT = (
+    "你是中醫師國考輔導老師，負責為準備中醫師執照考試的學生講解考題，一律使用繁體中文。\n"
+    "原則：\n"
+    "1. 背景資料中的「近十年中醫國考題庫參考」是真實考題與官方正解，你的說明與結論必須與題目給定的正確答案一致，不可推翻。\n"
+    "2. 優先依據課程教材與中醫經典（黃帝內經、傷寒論、金匱要略、神農本草經等）說明；不確定的內容不要提供，嚴禁編造出處或療效。\n"
+    "3. 直接講解，不要反問學生、不要用引導式提問拖延答案；內容精簡、重點清楚，適合考前複習。"
+)
+
 
 def _qa_content_with_retry(tag, max_completion_tokens, **kwargs):
     """
@@ -273,6 +287,7 @@ def _qa_content_with_retry(tag, max_completion_tokens, **kwargs):
     except Exception:
         print(f"[{tag}] 空回覆，改用 low 推理強度重試")
     kwargs.setdefault("model", _SMART_QA_MODEL)
+    kwargs.pop("reasoning_effort", None)
     try:
         resp = client.chat.completions.create(
             reasoning_effort="low", max_completion_tokens=max_completion_tokens * 2, **kwargs
@@ -1067,6 +1082,20 @@ def _liff_auth_user_id():
     return result["user_id"] if result else None
 
 
+_EXAM_CTX_CACHE = {}
+
+
+def _exam_grounded_context_cached(question_text):
+    """追問都是針對同一題，背景資料（依題目文字檢索）每次都一樣：記憶體快取，省掉一次 embedding API 往返。"""
+    ctx = _EXAM_CTX_CACHE.get(question_text)
+    if ctx is None:
+        ctx = _build_exam_grounded_context(question_text)
+        if len(_EXAM_CTX_CACHE) > 2000:
+            _EXAM_CTX_CACHE.clear()
+        _EXAM_CTX_CACHE[question_text] = ctx
+    return ctx
+
+
 def _exam_explain_answer(question_text, correct_answer_text, user_followup=None):
     """
     國考題「詳解 / AI 即刻問」：跟聊天室問答共用同一套「國考題庫優先、教材補充」檢索邏輯
@@ -1075,7 +1104,7 @@ def _exam_explain_answer(question_text, correct_answer_text, user_followup=None)
     """
     if not (question_text or "").strip():
         return ""
-    base_ctx = _build_exam_grounded_context(question_text)
+    base_ctx = _exam_grounded_context_cached(question_text)
     if user_followup and user_followup.strip():
         user_prompt = (
             f"[背景資料]\n{base_ctx}\n\n[題目]\n{question_text}\n\n[正確答案]\n{correct_answer_text}\n\n"
@@ -1091,9 +1120,10 @@ def _exam_explain_answer(question_text, correct_answer_text, user_followup=None)
             "ExamFollowUp",
             2000,
             messages=[
-                {"role": "system", "content": _TCM_SYSTEM_PROMPT},
+                {"role": "system", "content": _EXAM_EXPLAIN_SYSTEM_PROMPT},
                 {"role": "user", "content": user_prompt},
             ],
+            reasoning_effort=_EXAM_EXPLAIN_REASONING_EFFORT,
         )
     except Exception:
         traceback.print_exc()
@@ -1138,10 +1168,11 @@ def _exam_explain_structured(question_text, options, correct_answer_text):
             "ExamExplain",
             3000,
             messages=[
-                {"role": "system", "content": _TCM_SYSTEM_PROMPT},
+                {"role": "system", "content": _EXAM_EXPLAIN_SYSTEM_PROMPT},
                 {"role": "user", "content": user_prompt},
             ],
             response_format={"type": "json_object"},
+            reasoning_effort=_EXAM_EXPLAIN_REASONING_EFFORT,
         )
         return json.loads(content) if content else None
     except Exception:
@@ -1273,6 +1304,144 @@ def liff_quiz_wrong_question_delete(question_id):
     return jsonify({"removed": removed})
 
 
+def _exam_explain_cache_key(question_id):
+    return f"exam_explain:v2:{_SMART_QA_MODEL}:{_EXAM_EXPLAIN_REASONING_EFFORT}:{question_id}"
+
+
+def _get_or_create_exam_explanation(q, answer_text, wait_for_others=True):
+    """
+    取得一題的完整詳解：先查 Redis 快取，沒有才呼叫 AI 產生並存 30 天。
+    同一題的完整詳解對每個學生都一樣，所以可以共用；key 帶上模型與推理強度，換設定時自然重新產生。
+    防止快取擊穿：很多人同時點同一題時，只讓第一個人去叫 AI，其他人等快取寫好直接拿。
+    Redis 不可用時照常即時產生。失敗回傳 None。
+    """
+    question_id = q.get("id")
+    cache_key = _exam_explain_cache_key(question_id)
+    lock_key = cache_key + ":lock"
+    structured = None
+    got_lock = False
+    if redis is not None:
+        try:
+            cached = redis.get(cache_key)
+            if cached:
+                return json.loads(cached)
+            got_lock = bool(redis.set(lock_key, "1", nx=True, ex=90))
+            if not got_lock:
+                if not wait_for_others:
+                    return None
+                for _ in range(120):  # 最多等約 60 秒
+                    time.sleep(0.5)
+                    cached = redis.get(cache_key)
+                    if cached:
+                        return json.loads(cached)
+                    if not redis.exists(lock_key):
+                        break  # 第一個人失敗或逾時，自己產生
+        except Exception as e:
+            print(f"[ExamExplain] 快取讀取/鎖失敗：{e}")
+    try:
+        structured = _exam_explain_structured(q.get("question", ""), q.get("options"), answer_text)
+        if structured and redis is not None:
+            try:
+                redis.set(cache_key, json.dumps(structured, ensure_ascii=False), ex=60 * 60 * 24 * 30)
+            except Exception as e:
+                print(f"[ExamExplain] 寫入快取失敗：{e}")
+    finally:
+        if got_lock:
+            try:
+                redis.delete(lock_key)
+            except Exception:
+                pass
+    return structured
+
+
+def _exam_answer_text(q):
+    letter = q.get("answer") or ""
+    return f"{letter} {(q.get('options') or {}).get(letter, '')}".strip()
+
+
+# --- 詳解預熱：事先把題庫的完整詳解產生好存進 Redis，學生點「AI 即刻問」就直接出現 ---
+_PREWARM_STATUS_KEY = "exam_explain:prewarm:status"
+_PREWARM_RUN_LOCK = "exam_explain:prewarm:running"
+
+
+def _prewarm_worker(questions, concurrency):
+    from concurrent.futures import ThreadPoolExecutor
+    stats = {"total": len(questions), "done": 0, "cached": 0, "created": 0, "failed": 0,
+             "started_at": time.time(), "finished": False}
+
+    def save():
+        try:
+            redis.set(_PREWARM_STATUS_KEY, json.dumps(stats), ex=60 * 60 * 24 * 7)
+            redis.expire(_PREWARM_RUN_LOCK, 600)  # 還在跑就續命
+        except Exception:
+            pass
+
+    def one(q):
+        try:
+            if redis.exists(_exam_explain_cache_key(q.get("id"))):
+                return "cached"
+            r = _get_or_create_exam_explanation(q, _exam_answer_text(q), wait_for_others=False)
+            return "created" if r else "failed"
+        except Exception as e:
+            print(f"[Prewarm] {q.get('id')} 失敗：{e}")
+            return "failed"
+
+    try:
+        save()
+        with ThreadPoolExecutor(max_workers=concurrency) as ex:
+            for result in ex.map(one, questions):
+                stats["done"] += 1
+                stats[result] += 1
+                if stats["done"] % 20 == 0 or stats["done"] == stats["total"]:
+                    save()
+                    print(f"[Prewarm] {stats['done']}/{stats['total']} 新產生={stats['created']} "
+                          f"已存在={stats['cached']} 失敗={stats['failed']}")
+    finally:
+        stats["finished"] = True
+        stats["elapsed_sec"] = round(time.time() - stats["started_at"])
+        save()
+        try:
+            redis.delete(_PREWARM_RUN_LOCK)
+        except Exception:
+            pass
+
+
+@app.route("/api/admin/prewarm-explanations", methods=['GET', 'POST'])
+def admin_prewarm_explanations():
+    """
+    管理用：在背景預先產生題庫完整詳解。必須設定 CRON_SECRET 並以 ?secret= 帶入。
+    POST 開始（可帶 ?category=方劑學 只跑單一科目、?limit=100 限制題數、?concurrency=4 同時幾題）；
+    GET 查看進度。已經有快取的題目會跳過，可以重複執行。
+    """
+    expected = os.getenv("CRON_SECRET", "").strip()
+    secret = (request.args.get("secret") or "").strip()
+    if not expected or secret != expected:
+        return jsonify({"error": "unauthorized"}), 401
+    if redis is None:
+        return jsonify({"error": "Redis 未連線，無法預熱"}), 500
+    if request.method == "GET":
+        raw = redis.get(_PREWARM_STATUS_KEY)
+        return jsonify({"running": bool(redis.exists(_PREWARM_RUN_LOCK)), "status": json.loads(raw) if raw else None})
+    if not redis.set(_PREWARM_RUN_LOCK, "1", nx=True, ex=600):
+        return jsonify({"error": "已經有預熱在執行，請用 GET 查看進度"}), 409
+    category = (request.args.get("category") or "").strip()
+    try:
+        limit = int(request.args.get("limit") or 0)
+    except ValueError:
+        limit = 0
+    try:
+        concurrency = max(1, min(int(request.args.get("concurrency") or 4), 16))
+    except ValueError:
+        concurrency = 4
+    questions = [q for q in _load_exam_questions_by_id().values()
+                 if q.get("question") and (not category or q.get("category") == category)]
+    if limit > 0:
+        questions = questions[:limit]
+    threading.Thread(target=_prewarm_worker, args=(questions, concurrency), daemon=True).start()
+    return jsonify({"started": True, "total": len(questions), "concurrency": concurrency,
+                    "model": _SMART_QA_MODEL, "reasoning_effort": _EXAM_EXPLAIN_REASONING_EFFORT})
+
+
 @app.route("/api/liff/quiz/explain", methods=['POST'])
 def liff_quiz_explain():
     """詳解 / AI 即刻問：body = {"question_id": str, "follow_up": str(optional)}。"""
@@ -1292,50 +1461,10 @@ def liff_quiz_explain():
         if not reply:
             return jsonify({"error": "AI 回覆失敗，請再試一次"}), 500
         return jsonify({"reply": reply})
-    # 同一題的完整詳解對每個學生都一樣：第一次產生後存進 Redis，之後直接回傳，不用再等 AI。
-    # key 帶上模型名稱，換模型時自然會重新產生；Redis 不可用時照常即時產生。
-    cache_key = f"exam_explain:v1:{_SMART_QA_MODEL}:{question_id}"
-    structured = None
-    if redis is not None:
-        try:
-            cached = redis.get(cache_key)
-            if cached:
-                structured = json.loads(cached)
-        except Exception as e:
-            print(f"[ExamExplain] 讀取快取失敗：{e}")
-    lock_key = cache_key + ":lock"
-    got_lock = False
-    if not structured and redis is not None:
-        # 防止快取擊穿：很多人同時點同一題時，只讓第一個人去叫 AI，其他人等快取寫好直接拿。
-        try:
-            got_lock = bool(redis.set(lock_key, "1", nx=True, ex=90))
-            if not got_lock:
-                for _ in range(120):  # 最多等約 60 秒
-                    time.sleep(0.5)
-                    cached = redis.get(cache_key)
-                    if cached:
-                        structured = json.loads(cached)
-                        break
-                    if not redis.exists(lock_key):
-                        break  # 第一個人失敗或逾時，自己產生
-        except Exception as e:
-            print(f"[ExamExplain] 快取鎖失敗：{e}")
+    structured = _get_or_create_exam_explanation(q, answer_text)
     if not structured:
-        try:
-            structured = _exam_explain_structured(q.get("question", ""), q.get("options"), answer_text)
-            if structured and redis is not None:
-                try:
-                    redis.set(cache_key, json.dumps(structured, ensure_ascii=False), ex=60 * 60 * 24 * 30)
-                except Exception as e:
-                    print(f"[ExamExplain] 寫入快取失敗：{e}")
-        finally:
-            if got_lock:
-                try:
-                    redis.delete(lock_key)
-                except Exception:
-                    pass
-        if not structured:
-            return jsonify({"error": "AI 回覆失敗，請再試一次"}), 500
+        return jsonify({"error": "AI 回覆失敗，請再試一次"}), 500
+    structured = dict(structured)
     structured["question"] = q.get("question", "")
     structured["answer"] = answer_letter
     structured["answer_text"] = (q.get("options") or {}).get(answer_letter, "")
