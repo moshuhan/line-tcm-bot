@@ -1344,9 +1344,7 @@ def _tcm_openai_reply(user_id, text, reply_token=None):
             daemon=True,
         ).start()
 
-        # QA → Quiz：社交短句不出題
-        if ENABLE_QUIZ_GENERATION and not _is_social_reply:
-            threading.Thread(target=_process_quiz_sync, args=(user_id, base_reply, "en" if is_eng else "zh"), daemon=True).start()
+        # 小測驗功能已停用（聊天室只保留中醫問答；國考練習改由 LIFF 國考題庫提供），問答後不再自動出題。
 
         # 回覆：只回覆答案（無測驗訊息），根據 FORCE_PUSH_MODE 決定是否 push。
         ai_msg = text_with_quick_reply(ai_reply)
@@ -2061,6 +2059,10 @@ def process_text_async():
 
 @app.route("/api/process-quiz-async", methods=["POST"])
 def process_quiz_async():
+    return Response("小測驗功能已停用", status=410)
+
+
+def _process_quiz_async_disabled():
     """
     Background Task：依據已送出的中醫回答內容產生三選一小測驗並推送。
     由 _tcm_openai_reply 觸發，不阻塞原本的 webhook。
@@ -2386,15 +2388,6 @@ def handle_message(event):
         if user_text == "課務查詢":
             send_course_inquiry_flex(user_id, reply_token=event.reply_token)
             return
-        if (user_text or "").strip() == "測驗模式":
-            line_bot_api.reply_message(
-                event.reply_token,
-                text_with_quick_reply(
-                    "您現在就在「中醫問答 ＋ 小測驗」循環中～\n\n"
-                    "輸入任何中醫相關問題，我會先回答，再自動出一題小測驗。答完後可繼續問新問題，形成 QA → Quiz → QA → Quiz 的學習循環喔！✨"
-                ),
-            )
-            return
 
         # --- 寫作修訂模式隔離：優先判斷，跳過中醫邏輯 ---
         # 直接讀 Redis（繞過本地快取），避免 Vercel 多實例快取不同步導致誤判
@@ -2494,7 +2487,7 @@ def handle_message(event):
                 _start_loading_indicator(user_id)
                 note = generate_full_personalized_review_note(mongo_db, user_id, client)
                 if note:
-                    header = "📒 個人化複習筆記\n（根據你答錯過的測驗與問過的問題整理）\n\n"
+                    header = "📒 個人化複習筆記\n（根據你問過的問題整理）\n\n"
                     line_bot_api.reply_message(
                         event.reply_token,
                         text_with_quick_reply(header + note),
@@ -2502,52 +2495,11 @@ def handle_message(event):
                 else:
                     line_bot_api.reply_message(
                         event.reply_token,
-                        text_with_quick_reply("目前尚無足夠的學習紀錄可產生個人化筆記。\n先多問幾題中醫問題、做幾題測驗，之後再來試試看！"),
+                        text_with_quick_reply("目前尚無足夠的學習紀錄可產生個人化筆記。\n先多問幾題中醫問題，之後再來試試看！"),
                     )
             except Exception as e:
                 traceback.print_exc()
                 line_bot_api.reply_message(event.reply_token, text_with_quick_reply("個人化複習筆記暫時無法使用，請稍後再試。"))
-            return
-
-        # 主動複習測驗：依最近 10 筆互動產生個人化複習題
-        if user_text in ("複習測驗", "我要複習測驗") and mongo_db is not None:
-            try:
-                review_quiz = generate_review_quiz_from_interactions(mongo_db, user_id, client, last_n=10)
-                if review_quiz and review_quiz.get("question") and review_quiz.get("options") and review_quiz.get("answer"):
-                    if redis:
-                        redis.set(f"user_state:{user_id}", STATE_QUIZ_WAITING, ex=3600)
-                        redis.set(_redis_user_mode_key(user_id), "quiz", ex=3600)
-                        quiz_id_r = secrets.token_hex(8)
-                        set_mcq_quiz_data(
-                            redis,
-                            user_id,
-                            review_quiz.get("question", ""),
-                            review_quiz.get("options", []),
-                            review_quiz.get("answer", ""),
-                            review_quiz.get("explanation", ""),
-                            category="複習",
-                            quiz_id=quiz_id_r,
-                            quiz_type="Review",
-                        )
-                        set_quiz_pending(redis, user_id, review_quiz.get("question", ""))
-                    quiz_text = (
-                        "——\n📝 複習測驗（依你最近的問答出題）\n"
-                        + review_quiz["question"]
-                        + "\n"
-                        + "\n".join(review_quiz["options"])
-                        + "\n\n(點選 A/B/C 作答，或輸入新問題繼續學習～)"
-                    )
-                    line_bot_api.reply_message(
-                        event.reply_token,
-                        TextSendMessage(text=quiz_text, quick_reply=quick_reply_quiz_choices()),
-                    )
-                    if redis:
-                        redis.set(f"quiz_sent_at:{user_id}", str(time.time()), ex=3600)
-                    return
-                line_bot_api.reply_message(event.reply_token, text_with_quick_reply("尚無足夠的問答記錄可出複習題，先多問幾題中醫問題吧～"))
-            except Exception as e:
-                traceback.print_exc()
-                line_bot_api.reply_message(event.reply_token, text_with_quick_reply("複習測驗暫時無法使用，請稍後再試。"))
             return
 
         # 主動複習：使用者選擇「要複習筆記」
