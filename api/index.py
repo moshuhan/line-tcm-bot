@@ -161,9 +161,15 @@ line_bot_api = LineBotApi(os.getenv('LINE_CHANNEL_ACCESS_TOKEN'))
 line_webhook_handler = WebhookHandler(os.getenv('LINE_CHANNEL_SECRET'))
 # 使用 httpx + RetryTransport 緩解連線瞬斷
 _retry = Retry(total=3, backoff_factor=0.5)
+# 注意：有自訂 transport 時，httpx.Client(limits=...) 不會生效，連線上限要設在內層的 HTTPTransport。
+# 上課時可能上百人同時使用 LIFF，每個 worker 開到 200 條連線，避免在連線池排隊（同商業版 fbc5b6a）。
 _http_client = httpx.Client(
-    transport=RetryTransport(retry=_retry),
-    limits=httpx.Limits(max_keepalive_connections=5, max_connections=20),
+    transport=RetryTransport(
+        transport=httpx.HTTPTransport(
+            limits=httpx.Limits(max_keepalive_connections=50, max_connections=200),
+        ),
+        retry=_retry,
+    ),
 )
 client = OpenAI(api_key=os.getenv("OPENAI_API_KEY"), http_client=_http_client)
 
@@ -1297,15 +1303,39 @@ def liff_quiz_explain():
                 structured = json.loads(cached)
         except Exception as e:
             print(f"[ExamExplain] 讀取快取失敗：{e}")
+    lock_key = cache_key + ":lock"
+    got_lock = False
+    if not structured and redis is not None:
+        # 防止快取擊穿：很多人同時點同一題時，只讓第一個人去叫 AI，其他人等快取寫好直接拿。
+        try:
+            got_lock = bool(redis.set(lock_key, "1", nx=True, ex=90))
+            if not got_lock:
+                for _ in range(120):  # 最多等約 60 秒
+                    time.sleep(0.5)
+                    cached = redis.get(cache_key)
+                    if cached:
+                        structured = json.loads(cached)
+                        break
+                    if not redis.exists(lock_key):
+                        break  # 第一個人失敗或逾時，自己產生
+        except Exception as e:
+            print(f"[ExamExplain] 快取鎖失敗：{e}")
     if not structured:
-        structured = _exam_explain_structured(q.get("question", ""), q.get("options"), answer_text)
+        try:
+            structured = _exam_explain_structured(q.get("question", ""), q.get("options"), answer_text)
+            if structured and redis is not None:
+                try:
+                    redis.set(cache_key, json.dumps(structured, ensure_ascii=False), ex=60 * 60 * 24 * 30)
+                except Exception as e:
+                    print(f"[ExamExplain] 寫入快取失敗：{e}")
+        finally:
+            if got_lock:
+                try:
+                    redis.delete(lock_key)
+                except Exception:
+                    pass
         if not structured:
             return jsonify({"error": "AI 回覆失敗，請再試一次"}), 500
-        if redis is not None:
-            try:
-                redis.set(cache_key, json.dumps(structured, ensure_ascii=False), ex=60 * 60 * 24 * 30)
-            except Exception as e:
-                print(f"[ExamExplain] 寫入快取失敗：{e}")
     structured["question"] = q.get("question", "")
     structured["answer"] = answer_letter
     structured["answer_text"] = (q.get("options") or {}).get(answer_letter, "")
