@@ -229,7 +229,25 @@ FORCE_LANG = os.getenv("FORCE_LANG", "").strip().lower()  # "en" | "" (空=動�
 # 取代 max_tokens——這三個呼叫點已經配合改好，若之後要換回 gpt-4o 系列，記得把這兩個參數
 # 換回來（gpt-4o 系列吃 max_tokens，且支援自訂 temperature，拿掉 temperature 只是少了那個
 # 0.2 的低隨機性調校，不會報錯，但建議換回來維持原本的穩定輸出風格）。
-_SMART_QA_MODEL = "gpt-5.4"
+# 可在 Railway 設 QA_MODEL 換模型做速度／品質比較，不設就用 gpt-5.4。
+_SMART_QA_MODEL = os.getenv("QA_MODEL", "").strip() or "gpt-5.4"
+
+# 推理強度：gpt-5 系列會先「思考」再回答，思考越多回得越慢。可在 Railway 設 QA_REASONING_EFFORT
+# （none / minimal / low / medium / high）調整速度與品質的取捨，不設就用模型預設值。
+_QA_REASONING_EFFORT = os.getenv("QA_REASONING_EFFORT", "").strip().lower()
+
+
+def _qa_chat_completion(**kwargs):
+    """呼叫 _SMART_QA_MODEL；有設 QA_REASONING_EFFORT 就帶上，模型不接受該值時自動拿掉重試，避免整個問答掛掉。"""
+    kwargs.setdefault("model", _SMART_QA_MODEL)
+    if _QA_REASONING_EFFORT:
+        try:
+            return client.chat.completions.create(reasoning_effort=_QA_REASONING_EFFORT, **kwargs)
+        except Exception as e:
+            if "reasoning" not in str(e).lower():
+                raise
+            print(f"[QA] reasoning_effort={_QA_REASONING_EFFORT} 不被接受，改用模型預設：{e}")
+    return client.chat.completions.create(**kwargs)
 
 # --- QuickReply ---
 # 聊天室現在只有中醫問答一種功能，不需要模式切換按鈕，統一不附加 quick reply。
@@ -365,7 +383,21 @@ def _load_tcm_embeddings():
     return _TCM_EMBEDDINGS_CACHE
 
 
-def _semantic_search(query_text: str, top_k: int = 3) -> str:
+def _embed_query(query_text: str):
+    """問題文字 → 1536 維 query 向量（text-embedding-3-small）。失敗回傳 None。
+    題庫用的 512 維向量直接取前 512 維即可：text-embedding-3 的縮短維度就是截斷後再正規化，
+    而 cosine similarity 本身會正規化，結果完全相同——所以一次 API 呼叫就能給兩邊共用。"""
+    if not _NUMPY_AVAILABLE:
+        return None
+    try:
+        resp = client.embeddings.create(model="text-embedding-3-small", input=query_text[:2000])
+        return np.array(resp.data[0].embedding, dtype="float32")
+    except Exception as e:
+        print(f"[Embed] query embedding 失敗：{e}")
+        return None
+
+
+def _semantic_search(query_text: str, top_k: int = 3, q_vec=None) -> str:
     """
     語義向量搜尋：embed 使用者問題 → cosine similarity → 回傳 Top-K 知識點的合併文字。
     numpy 不可用、embeddings 未載入、或 API 失敗時回傳空字串，讓呼叫端 fallback。
@@ -375,11 +407,9 @@ def _semantic_search(query_text: str, top_k: int = 3) -> str:
     records = _load_tcm_embeddings()
     if not records:
         return ""
-    try:
-        resp = client.embeddings.create(model="text-embedding-3-small", input=query_text[:2000])
-        q_vec = np.array(resp.data[0].embedding, dtype="float32")
-    except Exception as e:
-        print(f"[Embed] query embedding 失敗：{e}")
+    if q_vec is None:
+        q_vec = _embed_query(query_text)
+    if q_vec is None:
         return ""
 
     scores = []
@@ -460,7 +490,7 @@ def _format_exam_question_for_context(q):
     return "\n".join(lines)
 
 
-def _semantic_search_exam(query_text: str, top_k: int = 3) -> str:
+def _semantic_search_exam(query_text: str, top_k: int = 3, q_vec=None) -> str:
     """
     在近十年中醫國考題庫（5254 題）裡做語意向量搜尋，回傳最相關 Top-K 題的題目、選項、
     官方正解，格式化成文字 context。找不到相關題目、embeddings 未產生、或 API 失敗時
@@ -469,14 +499,11 @@ def _semantic_search_exam(query_text: str, top_k: int = 3) -> str:
     cache = _load_exam_embeddings()
     if not cache:
         return ""
-    try:
-        resp = client.embeddings.create(
-            model="text-embedding-3-small", input=query_text[:2000], dimensions=512
-        )
-        q_vec = np.array(resp.data[0].embedding, dtype="float32")
-    except Exception as e:
-        print(f"[ExamEmbed] query embedding 失敗：{e}")
+    if q_vec is None:
+        q_vec = _embed_query(query_text)
+    if q_vec is None:
         return ""
+    q_vec = q_vec[: cache["matrix"].shape[1]]  # 題庫向量是 512 維：取前 512 維（等同 dimensions=512）
 
     matrix, norms, ids = cache["matrix"], cache["norms"], cache["ids"]
     q_norm = float(np.linalg.norm(q_vec)) + 1e-9
@@ -500,8 +527,9 @@ def _build_exam_grounded_context(query_text: str) -> str:
     與「查看完整詳解」三個路徑都共用這個函式，確保檢索優先順序一致——都是先查近十年
     國考題庫，再查教材知識庫補充，兩邊都查不到才 fallback 到全量教材文字。
     """
-    exam_ctx = _semantic_search_exam(query_text, top_k=3)
-    kb_ctx = _semantic_search(query_text, top_k=2)
+    q_vec = _embed_query(query_text)  # 只呼叫一次 embedding API，題庫與教材共用
+    exam_ctx = _semantic_search_exam(query_text, top_k=3, q_vec=q_vec)
+    kb_ctx = _semantic_search(query_text, top_k=2, q_vec=q_vec)
     parts = []
     if exam_ctx:
         parts.append("【近十年中醫國考題庫參考】\n" + exam_ctx)
@@ -785,7 +813,9 @@ def _tcm_openai_reply(user_id, text, reply_token=None):
 
     # 優先查國考題庫（近十年真實考題＋官方正解），再查教材知識庫補充；
     # 兩邊都查不到才 fallback 到全量教材文字（維持原本行為）
+    t_retrieval = time.time()
     ctx = _build_exam_grounded_context(retrieval_query)
+    t_retrieval = time.time() - t_retrieval
 
     if not ctx or not ctx.strip():
         return False
@@ -860,11 +890,20 @@ def _tcm_openai_reply(user_id, text, reply_token=None):
 
         messages.append({"role": "user", "content": user_question})
 
-        resp = client.chat.completions.create(
-            model=_SMART_QA_MODEL,
+        t_llm = time.time()
+        resp = _qa_chat_completion(
             messages=messages,
             max_completion_tokens=800,
         )
+        t_llm = time.time() - t_llm
+        try:
+            _u = resp.usage
+            _rt = getattr(getattr(_u, "completion_tokens_details", None), "reasoning_tokens", None)
+            print(f"[QA timing] retrieval={t_retrieval:.1f}s llm={t_llm:.1f}s total={time.time() - start_ts:.1f}s "
+                  f"prompt_tokens={_u.prompt_tokens} completion_tokens={_u.completion_tokens} reasoning_tokens={_rt} "
+                  f"effort={_QA_REASONING_EFFORT or 'default'} model={_SMART_QA_MODEL}")
+        except Exception:
+            pass
         base_reply = (resp.choices[0].message.content or "").strip()[:800]
         # 社交短句判斷：GPT 回應很短且不含資料來源標記，視為社交回應，不補 disclaimer
         _is_social_reply = len(base_reply) < 120 and "資料來源" not in base_reply and "Sources" not in base_reply
@@ -1011,8 +1050,7 @@ def _exam_explain_answer(question_text, correct_answer_text, user_followup=None)
             f"請說明這一題的詳解：為什麼答案是這個選項，並簡要指出其他選項錯在哪裡。"
         )
     try:
-        resp = client.chat.completions.create(
-            model=_SMART_QA_MODEL,
+        resp = _qa_chat_completion(
             messages=[
                 {"role": "system", "content": _TCM_SYSTEM_PROMPT},
                 {"role": "user", "content": user_prompt},
@@ -1059,8 +1097,7 @@ def _exam_explain_structured(question_text, options, correct_answer_text):
         "breakdown 陣列依題目性質決定要不要放內容，完全不適用就給空陣列 []。"
     )
     try:
-        resp = client.chat.completions.create(
-            model=_SMART_QA_MODEL,
+        resp = _qa_chat_completion(
             messages=[
                 {"role": "system", "content": _TCM_SYSTEM_PROMPT},
                 {"role": "user", "content": user_prompt},
@@ -1217,9 +1254,26 @@ def liff_quiz_explain():
         if not reply:
             return jsonify({"error": "AI 回覆失敗，請再試一次"}), 500
         return jsonify({"reply": reply})
-    structured = _exam_explain_structured(q.get("question", ""), q.get("options"), answer_text)
+    # 同一題的完整詳解對每個學生都一樣：第一次產生後存進 Redis，之後直接回傳，不用再等 AI。
+    # key 帶上模型名稱，換模型時自然會重新產生；Redis 不可用時照常即時產生。
+    cache_key = f"exam_explain:v1:{_SMART_QA_MODEL}:{question_id}"
+    structured = None
+    if redis is not None:
+        try:
+            cached = redis.get(cache_key)
+            if cached:
+                structured = json.loads(cached)
+        except Exception as e:
+            print(f"[ExamExplain] 讀取快取失敗：{e}")
     if not structured:
-        return jsonify({"error": "AI 回覆失敗，請再試一次"}), 500
+        structured = _exam_explain_structured(q.get("question", ""), q.get("options"), answer_text)
+        if not structured:
+            return jsonify({"error": "AI 回覆失敗，請再試一次"}), 500
+        if redis is not None:
+            try:
+                redis.set(cache_key, json.dumps(structured, ensure_ascii=False), ex=60 * 60 * 24 * 30)
+            except Exception as e:
+                print(f"[ExamExplain] 寫入快取失敗：{e}")
     structured["question"] = q.get("question", "")
     structured["answer"] = answer_letter
     structured["answer_text"] = (q.get("options") or {}).get(answer_letter, "")
