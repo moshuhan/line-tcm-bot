@@ -1096,7 +1096,26 @@ def _exam_grounded_context_cached(question_text):
     return ctx
 
 
-def _exam_explain_answer(question_text, correct_answer_text, user_followup=None):
+def _format_explanation_for_context(ex):
+    """把完整詳解 JSON 轉成給追問用的背景文字。"""
+    if not isinstance(ex, dict):
+        return ""
+    lines = []
+    if ex.get("core"):
+        lines.append(f"考點核心：{ex['core']}")
+    for b in ex.get("breakdown") or []:
+        if isinstance(b, dict):
+            role = f"{b.get('role')}－" if b.get("role") else ""
+            lines.append(f"- {role}{b.get('name', '')}（{b.get('tag', '')}）：{b.get('note', '')}")
+    for label, key in (("陷阱", "trap_note"), ("口訣", "mnemonic"), ("延伸考點", "extension")):
+        if ex.get(key):
+            lines.append(f"{label}：{ex[key]}")
+    if ex.get("citation_source"):
+        lines.append(f"出處：{ex['citation_source']} {ex.get('citation_quote') or ''}".strip())
+    return "\n".join(lines)
+
+
+def _exam_explain_answer(question_text, correct_answer_text, user_followup=None, explanation=None):
     """
     國考題「詳解 / AI 即刻問」：跟聊天室問答共用同一套「國考題庫優先、教材補充」檢索邏輯
     （_build_exam_grounded_context）當 context，純函式、回傳文字，不寫入 LINE。
@@ -1105,6 +1124,10 @@ def _exam_explain_answer(question_text, correct_answer_text, user_followup=None)
     if not (question_text or "").strip():
         return ""
     base_ctx = _exam_grounded_context_cached(question_text)
+    ex_text = _format_explanation_for_context(explanation)
+    if ex_text:
+        # 有這題的完整詳解就一起給 AI，追問的回答才會跟學生剛看到的詳解一致
+        base_ctx = f"【本題完整詳解（學生剛看過，回答須與此一致）】\n{ex_text}\n\n{base_ctx}"
     if user_followup and user_followup.strip():
         user_prompt = (
             f"[背景資料]\n{base_ctx}\n\n[題目]\n{question_text}\n\n[正確答案]\n{correct_answer_text}\n\n"
@@ -1304,6 +1327,44 @@ def liff_quiz_wrong_question_delete(question_id):
     return jsonify({"removed": removed})
 
 
+# 已審核／匯出的完整詳解：data/exam_explanations.json（{題目 id: 詳解 JSON}）。
+# 這份檔案進版控，老師或助教可以直接修改；有收錄的題目一律以檔案為準，不呼叫 AI、也不受模型設定影響。
+_SAVED_EXPLANATIONS = None
+
+
+def _load_saved_explanations():
+    global _SAVED_EXPLANATIONS
+    if _SAVED_EXPLANATIONS is not None:
+        return _SAVED_EXPLANATIONS
+    path = os.path.join(_DATA_DIR, "exam_explanations.json")
+    _SAVED_EXPLANATIONS = {}
+    if os.path.isfile(path):
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, dict):
+                _SAVED_EXPLANATIONS = data
+            print(f"[ExamExplain] 載入 {len(_SAVED_EXPLANATIONS)} 題已存檔詳解")
+        except Exception as e:
+            print(f"[ExamExplain] 讀取 exam_explanations.json 失敗：{e}")
+    return _SAVED_EXPLANATIONS
+
+
+def _find_existing_exam_explanation(question_id):
+    """只找現成的詳解（存檔 → Redis 快取），找不到回傳 None，不會呼叫 AI。"""
+    saved = _load_saved_explanations().get(question_id)
+    if saved:
+        return saved
+    if redis is not None:
+        try:
+            cached = redis.get(_exam_explain_cache_key(question_id))
+            if cached:
+                return json.loads(cached)
+        except Exception:
+            pass
+    return None
+
+
 def _exam_explain_cache_key(question_id):
     return f"exam_explain:v2:{_SMART_QA_MODEL}:{_EXAM_EXPLAIN_REASONING_EFFORT}:{question_id}"
 
@@ -1316,6 +1377,9 @@ def _get_or_create_exam_explanation(q, answer_text, wait_for_others=True):
     Redis 不可用時照常即時產生。失敗回傳 None。
     """
     question_id = q.get("id")
+    saved = _load_saved_explanations().get(question_id)
+    if saved:
+        return saved
     cache_key = _exam_explain_cache_key(question_id)
     lock_key = cache_key + ":lock"
     structured = None
@@ -1378,7 +1442,7 @@ def _prewarm_worker(questions, concurrency):
 
     def one(q):
         try:
-            if redis.exists(_exam_explain_cache_key(q.get("id"))):
+            if q.get("id") in _load_saved_explanations() or redis.exists(_exam_explain_cache_key(q.get("id"))):
                 return "cached"
             r = _get_or_create_exam_explanation(q, _exam_answer_text(q), wait_for_others=False)
             return "created" if r else "failed"
@@ -1442,6 +1506,35 @@ def admin_prewarm_explanations():
                     "model": _SMART_QA_MODEL, "reasoning_effort": _EXAM_EXPLAIN_REASONING_EFFORT})
 
 
+@app.route("/api/admin/export-explanations", methods=['GET'])
+def admin_export_explanations():
+    """
+    管理用：把 Redis 裡目前模型設定產生的完整詳解匯出成 JSON（{題目 id: 詳解}），
+    存成 data/exam_explanations.json 進版控。已存檔的題目也會一併輸出（存檔優先）。
+    必須設定 CRON_SECRET 並以 ?secret= 帶入。
+    """
+    expected = os.getenv("CRON_SECRET", "").strip()
+    if not expected or (request.args.get("secret") or "").strip() != expected:
+        return jsonify({"error": "unauthorized"}), 401
+    if redis is None:
+        return jsonify({"error": "Redis 未連線"}), 500
+    prefix = _exam_explain_cache_key("")
+    out = {}
+    for key in redis.scan_iter(match=prefix + "*", count=1000):
+        if key.endswith(":lock"):
+            continue
+        raw = redis.get(key)
+        if raw:
+            try:
+                out[key[len(prefix):]] = json.loads(raw)
+            except Exception:
+                pass
+    out.update(_load_saved_explanations())
+    body = json.dumps(dict(sorted(out.items())), ensure_ascii=False, indent=1)
+    return Response(body, mimetype="application/json",
+                    headers={"Content-Disposition": "attachment; filename=exam_explanations.json"})
+
+
 @app.route("/api/liff/quiz/explain", methods=['POST'])
 def liff_quiz_explain():
     """詳解 / AI 即刻問：body = {"question_id": str, "follow_up": str(optional)}。"""
@@ -1457,7 +1550,8 @@ def liff_quiz_explain():
     answer_letter = q.get("answer") or ""
     answer_text = f"{answer_letter} {(q.get('options') or {}).get(answer_letter, '')}".strip()
     if follow_up:
-        reply = _exam_explain_answer(q.get("question", ""), answer_text, follow_up)
+        reply = _exam_explain_answer(q.get("question", ""), answer_text, follow_up,
+                                     explanation=_find_existing_exam_explanation(q.get("id")))
         if not reply:
             return jsonify({"error": "AI 回覆失敗，請再試一次"}), 500
         return jsonify({"reply": reply})
